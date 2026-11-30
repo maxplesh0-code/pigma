@@ -40,11 +40,16 @@ Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
 Write-Host "== Checking the frozen application ==" -ForegroundColor Cyan
-& "dist\RAWImageConverter\RAWImageConverter.exe" --selftest
-if ($LASTEXITCODE -ne 0) { throw "Self test of the frozen application failed" }
+# The application is a windowed build, so wait for it explicitly to get
+# a real exit code.
+function Invoke-App([string]$Exe, [string[]]$Arguments) {
+    $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "$Exe $Arguments exited with $($p.ExitCode)" }
+}
+$app = "dist\RAWImageConverter\RAWImageConverter.exe"
+Invoke-App $app @("--selftest")
 $env:QT_QPA_PLATFORM = "offscreen"
-& "dist\RAWImageConverter\RAWImageConverter.exe" --selftest-ui
-if ($LASTEXITCODE -ne 0) { throw "UI self test of the frozen application failed" }
+Invoke-App $app @("--selftest-ui")
 Remove-Item Env:\QT_QPA_PLATFORM
 
 Write-Host "== Building the installer ==" -ForegroundColor Cyan

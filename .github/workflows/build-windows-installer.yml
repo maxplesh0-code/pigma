@@ -44,12 +44,20 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean build_tools/RAWImageConverter.spec
 
       - name: Self test the frozen application
-        run: .\dist\RAWImageConverter\RAWImageConverter.exe --selftest
-
-      - name: Open and close the window from the frozen application
         env:
           QT_QPA_PLATFORM: offscreen
-        run: .\dist\RAWImageConverter\RAWImageConverter.exe --selftest-ui
+        run: |
+          function Invoke-App([string]$Exe, [string[]]$Arguments) {
+            # The app is a windowed build, so PowerShell would not wait for it.
+            # Start-Process -Wait gives the real exit code and captured output.
+            $log = Join-Path $env:RUNNER_TEMP ("app_" + [guid]::NewGuid() + ".txt")
+            $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log
+            if (Test-Path $log) { Get-Content $log }
+            if ($p.ExitCode -ne 0) { throw "$Exe $Arguments exited with $($p.ExitCode)" }
+          }
+          Invoke-App "dist\RAWImageConverter\RAWImageConverter.exe" @("--version")
+          Invoke-App "dist\RAWImageConverter\RAWImageConverter.exe" @("--selftest")
+          Invoke-App "dist\RAWImageConverter\RAWImageConverter.exe" @("--selftest-ui")
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
@@ -58,6 +66,15 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path installer | Out-Null
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" build_tools\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAWImageConverter_Setup
+          path: installer/RAWImageConverter_Setup.exe
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Install silently and test the installed application
         run: |
@@ -67,12 +84,18 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
           $installed = "$env:RUNNER_TEMP\RICTest\RAWImageConverter.exe"
           if (-not (Test-Path $installed)) { throw "The application was not installed" }
-          & $installed --version
-          & $installed --selftest
-          if ($LASTEXITCODE -ne 0) { throw "Self test of the installed application failed" }
+          function Invoke-App([string]$Exe, [string[]]$Arguments) {
+            # The app is a windowed build, so PowerShell would not wait for it.
+            # Start-Process -Wait gives the real exit code and captured output.
+            $log = Join-Path $env:RUNNER_TEMP ("app_" + [guid]::NewGuid() + ".txt")
+            $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log
+            if (Test-Path $log) { Get-Content $log }
+            if ($p.ExitCode -ne 0) { throw "$Exe $Arguments exited with $($p.ExitCode)" }
+          }
+          Invoke-App $installed @("--version")
+          Invoke-App $installed @("--selftest")
           $env:QT_QPA_PLATFORM = "offscreen"
-          & $installed --selftest-ui
-          if ($LASTEXITCODE -ne 0) { throw "UI self test of the installed application failed" }
+          Invoke-App $installed @("--selftest-ui")
           Remove-Item Env:\QT_QPA_PLATFORM
 
       - name: Check the start menu shortcut
@@ -91,10 +114,3 @@ jobs:
           if (Test-Path "$env:RUNNER_TEMP\RICTest\RAWImageConverter.exe") { throw "Uninstall left the application behind" }
           Write-Host "Uninstall completed cleanly"
 
-      - name: Upload the installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: RAWImageConverter_Setup
-          path: installer/RAWImageConverter_Setup.exe
-          if-no-files-found: error
-          retention-days: 30

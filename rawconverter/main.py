@@ -17,6 +17,37 @@ Usage:
 """
 
 
+def _ensure_console_output() -> None:
+    """Write to the terminal that started a windowed build on Windows.
+
+    The packaged executable is a GUI application, so it has no console of its
+    own and ``sys.stdout`` is None. Attaching to the console of whoever
+    launched it makes --version, --help and --selftest behave normally. An
+    inherited pipe is left alone so redirection keeps working.
+    """
+    if sys.platform != "win32":
+        return
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        import ctypes
+
+        ATTACH_PARENT_PROCESS = -1
+        if not ctypes.windll.kernel32.AttachConsole(ATTACH_PARENT_PROCESS):
+            return
+        for name in ("stdout", "stderr"):
+            if getattr(sys, name, None) is None:
+                setattr(sys, name, open("CONOUT$", "w", buffering=1,
+                                        encoding="utf-8", errors="replace"))
+        if getattr(sys, "stdin", None) is None:
+            try:
+                sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def _selftest_ui() -> int:
     """Create the real window, let it settle, then close it. Used by the build."""
     try:
@@ -48,6 +79,8 @@ def main(argv=None) -> int:
     from . import APP_NAME, APP_VERSION, ORG_NAME
 
     flags = {a.lower() for a in argv[1:] if a.startswith("-")}
+    if flags:
+        _ensure_console_output()
     if flags & {"-h", "--help", "/?"}:
         print(USAGE)
         return 0
