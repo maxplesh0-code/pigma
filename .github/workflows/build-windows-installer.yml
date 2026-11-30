@@ -1,0 +1,116 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: ["claude/**", "main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Report the versions in use
+        run: |
+          python -c "import sys, numpy, PIL, rawpy, tifffile, PySide6; from PIL import features; print('python', sys.version); print('numpy', numpy.__version__); print('pillow', PIL.__version__, 'avif', features.check('avif'), 'webp', features.check('webp')); print('libraw', rawpy.libraw_version); print('tifffile', tifffile.__version__); print('pyside6', PySide6.__version__)"
+
+      - name: Run the test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+
+      - name: Build the application icon
+        run: python rawconverter/resources/make_icon.py
+
+      - name: Freeze the application with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean build_tools/RAWImageConverter.spec
+
+      - name: Self test the frozen application
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          function Invoke-App([string]$Exe, [string[]]$Arguments) {
+            # The app is a windowed build, so PowerShell would not wait for it.
+            # Start-Process -Wait gives the real exit code and captured output.
+            $log = Join-Path $env:RUNNER_TEMP ("app_" + [guid]::NewGuid() + ".txt")
+            $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log
+            if (Test-Path $log) { Get-Content $log }
+            if ($p.ExitCode -ne 0) { throw "$Exe $Arguments exited with $($p.ExitCode)" }
+          }
+          Invoke-App "dist\RAWImageConverter\RAWImageConverter.exe" @("--version")
+          Invoke-App "dist\RAWImageConverter\RAWImageConverter.exe" @("--selftest")
+          Invoke-App "dist\RAWImageConverter\RAWImageConverter.exe" @("--selftest-ui")
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the installer
+        run: |
+          New-Item -ItemType Directory -Force -Path installer | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" build_tools\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAWImageConverter_Setup
+          path: installer/RAWImageConverter_Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Install silently and test the installed application
+        run: |
+          $setup = "installer\RAWImageConverter_Setup.exe"
+          Write-Host "Installer size: $([math]::Round((Get-Item $setup).Length / 1MB, 1)) MB"
+          $process = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-","/DIR=$env:RUNNER_TEMP\RICTest" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+          $installed = "$env:RUNNER_TEMP\RICTest\RAWImageConverter.exe"
+          if (-not (Test-Path $installed)) { throw "The application was not installed" }
+          function Invoke-App([string]$Exe, [string[]]$Arguments) {
+            # The app is a windowed build, so PowerShell would not wait for it.
+            # Start-Process -Wait gives the real exit code and captured output.
+            $log = Join-Path $env:RUNNER_TEMP ("app_" + [guid]::NewGuid() + ".txt")
+            $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log
+            if (Test-Path $log) { Get-Content $log }
+            if ($p.ExitCode -ne 0) { throw "$Exe $Arguments exited with $($p.ExitCode)" }
+          }
+          Invoke-App $installed @("--version")
+          Invoke-App $installed @("--selftest")
+          $env:QT_QPA_PLATFORM = "offscreen"
+          Invoke-App $installed @("--selftest-ui")
+          Remove-Item Env:\QT_QPA_PLATFORM
+
+      - name: Check the start menu shortcut
+        run: |
+          $shortcut = Get-ChildItem -Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs","$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter "RAW Image Converter.lnk" -ErrorAction SilentlyContinue
+          if (-not $shortcut) { throw "No start menu shortcut was created" }
+          Write-Host "Shortcut: $($shortcut[0].FullName)"
+
+      - name: Uninstall silently
+        run: |
+          $uninstaller = Get-ChildItem -Path "$env:RUNNER_TEMP\RICTest" -Filter "unins*.exe" | Select-Object -First 1
+          if (-not $uninstaller) { throw "No uninstaller was installed" }
+          $process = Start-Process -FilePath $uninstaller.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstaller exited with $($process.ExitCode)" }
+          Start-Sleep -Seconds 5
+          if (Test-Path "$env:RUNNER_TEMP\RICTest\RAWImageConverter.exe") { throw "Uninstall left the application behind" }
+          Write-Host "Uninstall completed cleanly"
+
